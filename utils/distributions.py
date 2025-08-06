@@ -49,7 +49,6 @@ def gaussian_nll(mean, std, targets, mask=None, alpha=1.0, beta=1.0, gamma=1.0):
     valid_mean = mean[valid_indices]
     valid_std = std[valid_indices]
     valid_targets = targets[valid_indices]
-    
     # Calculate element-wise NLL on valid values only with scaling parameters
     element_nll = 0.5 * (alpha * torch.log(2 * torch.tensor(np.pi, device=valid_mean.device)) + 
                          beta * 2 * torch.log(valid_std) + 

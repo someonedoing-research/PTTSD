@@ -12,11 +12,145 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
 
-from models.ablation_models import AblationLSTMSeq2Seq
+from models.pttsd import ProbabilisticLSTM
 from preprocessing.SequenceTextualEDAICDataset import get_sequence_dataloader
-from utils.config import BayesianLSTMConfig
-from prob_lstm import train_probabilistic_lstm, evaluate_probabilistic_lstm, set_seed, _point_metrics, pad_tensors_to_max_length
+from utils.pttsd_config import ImprovedBayesianLSTMConfig
+from train_pttsd import train_pttsd, evaluate_pttsd, set_seed, _point_metrics
 from utils.early_stopping import EarlyStopping
+
+class AblationPTTSD(ProbabilisticLSTM):
+    """
+    Ablation version of PTTSD that allows disabling specific components.
+    """
+    def __init__(self, embed_dim=384, hidden_dim=50, num_layers=2, bidirectional=True, 
+                 num_outputs=1, dropout=0.3, fixed_uncertainty_budget=False,
+                 distribution_type="gaussian", uncertainty_conditioning="minimal", seq2seq=True,
+                 use_attention=True, use_residual=True, use_variance=True):
+        # Initialize parent but override some components based on ablation flags
+        super().__init__(
+            embed_dim=embed_dim, 
+            hidden_dim=hidden_dim, 
+            num_layers=num_layers,
+            bidirectional=bidirectional, 
+            num_outputs=num_outputs, 
+            dropout=dropout,
+            fixed_uncertainty_budget=fixed_uncertainty_budget,
+            distribution_type=distribution_type if use_variance else "gaussian",
+            uncertainty_conditioning=uncertainty_conditioning,
+            seq2seq=seq2seq
+        )
+        
+        self.use_attention = use_attention
+        self.use_residual = use_residual
+        self.use_variance = use_variance
+        
+        # If not using attention, replace with identity
+        if not use_attention:
+            self.attention = torch.nn.Identity()
+            
+    def forward(self, x, attention_mask=None):
+        # Generate padding mask from input if not provided
+        key_padding_mask = None
+        if attention_mask is not None and self.use_attention:
+            key_padding_mask = ~attention_mask  # Invert for MultiheadAttention
+        
+        # Pass sequence through LSTM
+        lstm_out, _ = self.lstm(x)
+        lstm_out = self.dropout1(lstm_out)
+        
+        # Apply attention with padding mask (or skip if disabled)
+        if self.use_attention and hasattr(self.attention, 'forward'):
+            attended_out, _ = self.attention(
+                query=lstm_out,
+                key=lstm_out,
+                value=lstm_out,
+                key_padding_mask=key_padding_mask
+            )
+            
+            # Residual connection (or skip if disabled)
+            if self.use_residual:
+                attended_out = lstm_out + attended_out
+        else:
+            attended_out = lstm_out
+        
+        # Handle seq2seq vs seq2one modes
+        if self.seq2seq:
+            # Sequence-to-sequence: output at each timestep
+            mean = self.mean_net(attended_out)
+            
+            if not self.use_variance:
+                # Return only mean for deterministic model
+                return mean, None
+            
+            # Calculate uncertainty using the selected network
+            if self.distribution_type == "evidential":
+                uncertainty, evidential_params = self.uncertainty_network(attended_out, x, attention_mask, mean)
+                
+                # Apply fixed uncertainty budget if requested
+                if self.fixed_uncertainty_budget:
+                    batch_size, seq_len, _ = uncertainty.shape
+                    time_weights = torch.arange(1, seq_len + 1, device=uncertainty.device).float() ** 0.5
+                    time_weights = time_weights.unsqueeze(0).unsqueeze(-1).expand_as(uncertainty)
+                    weighted_uncertainty = uncertainty * time_weights
+                    uncertainty_sum = weighted_uncertainty.sum(dim=(1, 2), keepdim=True)
+                    uncertainty = weighted_uncertainty / uncertainty_sum.clamp(min=1e-8)
+                
+                return mean, uncertainty, evidential_params
+            else:
+                std = self.uncertainty_network(attended_out, x, attention_mask, mean)
+                
+                # Apply fixed uncertainty budget if requested
+                if self.fixed_uncertainty_budget:
+                    batch_size, seq_len, _ = std.shape
+                    time_weights = torch.arange(1, seq_len + 1, device=std.device).float() ** 0.5
+                    time_weights = time_weights.unsqueeze(0).unsqueeze(-1).expand_as(std)
+                    weighted_std = std * time_weights
+                    std_sum = weighted_std.sum(dim=(1, 2), keepdim=True)
+                    std = weighted_std / std_sum.clamp(min=1e-8)
+                
+                # For Student-t, also return degrees of freedom
+                if self.distribution_type == "student_t":
+                    df = torch.nn.functional.softplus(self.df_net(attended_out)) + 2.0  # df > 2 for finite variance
+                    return mean, std, df
+                else:
+                    return mean, std
+        else:
+            # Sequence-to-one: pool the sequence representation
+            # Use attention mask to pool only over valid positions
+            if attention_mask is not None:
+                # Masked average pooling
+                mask_expanded = attention_mask.unsqueeze(-1).expand_as(attended_out)
+                masked_attended = attended_out * mask_expanded.float()
+                seq_lens = attention_mask.sum(dim=1, keepdim=True).float()  # [batch_size, 1]
+                pooled_out = masked_attended.sum(dim=1) / seq_lens.clamp(min=1.0)  # [batch_size, hidden_size]
+            else:
+                # Simple average pooling
+                pooled_out = attended_out.mean(dim=1)  # [batch_size, hidden_size]
+            
+            # Calculate mean (single output per sequence)
+            mean = self.mean_net(pooled_out)  # [batch_size, num_outputs]
+            mean = mean.unsqueeze(1)  # [batch_size, 1, num_outputs] for consistency
+            
+            if not self.use_variance:
+                # Return only mean for deterministic model
+                return mean, None
+                
+            # Calculate uncertainty
+            if self.distribution_type == "evidential":
+                uncertainty, evidential_params = self.uncertainty_network(
+                    pooled_out.unsqueeze(1), x, attention_mask, mean
+                )
+                return mean, uncertainty, evidential_params
+            else:
+                std = self.uncertainty_network(
+                    pooled_out.unsqueeze(1), x, attention_mask, mean
+                )
+                
+                if self.distribution_type == "student_t":
+                    df = torch.nn.functional.softplus(self.df_net(pooled_out.unsqueeze(1))) + 2.0
+                    return mean, std, df
+                else:
+                    return mean, std
 
 def run_ablation_studies(base_config=None, output_dir="ablation_results", 
                          nll_alpha=1.0, nll_beta=1.0, nll_gamma=2.0):
@@ -38,7 +172,7 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
     
     # Create or use provided config
     if base_config is None:
-        cfg = BayesianLSTMConfig()
+        cfg = ImprovedBayesianLSTMConfig()
     else:
         cfg = base_config
     
@@ -57,6 +191,8 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
     base_seed = cfg.seed
     
     # Get data loaders first (reused for all experiments)
+    label_per_utterance = cfg.label_per_utterance if cfg.seq2seq else False
+    
     train_dl = get_sequence_dataloader(
         batch_size=cfg.batch_size, 
         split="train", 
@@ -66,7 +202,11 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         model_name=cfg.model_name, 
         model_type=cfg.model_type, 
         sum_labels=cfg.sum_labels, 
-        label_per_utterance=cfg.label_per_utterance
+        label_per_utterance=label_per_utterance,
+        use_sliding_window=cfg.use_sliding_window,
+        window_size=cfg.window_size,
+        window_stride=cfg.window_stride,
+        seq2seq=cfg.seq2seq
     )
     
     val_dl = get_sequence_dataloader(
@@ -78,7 +218,11 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         model_name=cfg.model_name, 
         model_type=cfg.model_type, 
         sum_labels=cfg.sum_labels, 
-        label_per_utterance=cfg.label_per_utterance
+        label_per_utterance=label_per_utterance,
+        use_sliding_window=cfg.use_sliding_window,
+        window_size=cfg.window_size,
+        window_stride=cfg.window_stride,
+        seq2seq=cfg.seq2seq
     )
     
     test_dl = get_sequence_dataloader(
@@ -90,7 +234,11 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         model_name=cfg.model_name, 
         model_type=cfg.model_type, 
         sum_labels=cfg.sum_labels, 
-        label_per_utterance=cfg.label_per_utterance
+        label_per_utterance=label_per_utterance,
+        use_sliding_window=cfg.use_sliding_window,
+        window_size=cfg.window_size,
+        window_stride=cfg.window_stride,
+        seq2seq=cfg.seq2seq
     )
     
     # Get embedding dimension from data
@@ -112,7 +260,7 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         os.makedirs(exp_dir, exist_ok=True)
         
         # Create model with specific ablation configuration
-        model = AblationLSTMSeq2Seq(
+        model = AblationPTTSD(
             embed_dim=embed_dim,
             hidden_dim=cfg.hidden_dim,
             num_layers=cfg.num_layers,
@@ -121,60 +269,57 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
             dropout=cfg.dropout,
             fixed_uncertainty_budget=cfg.fixed_uncertainty_budget,
             distribution_type=cfg.distribution_type,
+            uncertainty_conditioning=cfg.uncertainty_conditioning,
+            seq2seq=cfg.seq2seq,
             use_attention=config["use_attention"],
             use_residual=config["use_residual"],
             use_variance=config["use_variance"]
         )
         
-        # Adjust training parameters if needed (e.g., No_Variance should use MSE loss)
+        # Adjust training parameters based on configuration
         if not config["use_variance"]:
             train_loss = "mse"
+            train_distribution_type = "gaussian"  # Force gaussian for deterministic
+            use_regularization = False
+            temporal_weight = 0.0
+            diversity_weight_val = 0.0
+            calibration_weight_val = 0.0
         else:
             train_loss = cfg.loss_type
+            train_distribution_type = cfg.distribution_type
+            use_regularization = cfg.use_uncertainty_regularization
+            temporal_weight = cfg.temporal_smooth_weight
+            diversity_weight_val = cfg.diversity_weight
+            calibration_weight_val = cfg.calibration_weight
         
-        # Train the model with explicit NLL parameters
-        if not config["use_variance"]:
-            history = train_deterministic_model(
-                model=model,
-                train_dataloader=train_dl,
-                val_dataloader=val_dl,
-                epochs=cfg.num_epochs,
-                lr=cfg.learning_rate,
-                patience=cfg.early_stopping_patience,
-                transform_targets=cfg.transform_targets,
-                scheduler_type=cfg.lr_scheduler,
-                min_lr=cfg.min_lr,
-                lr_patience=cfg.lr_patience,
-                lr_factor=cfg.lr_factor,
-                lr_step_size=cfg.lr_step_size,
-                lr_gamma=cfg.lr_gamma,
-                lr_warmup_epochs=cfg.lr_warmup_epochs,
-                lr_pct_start=cfg.lr_pct_start
-            )
-        else:
-            # Probabilistic training for models with variance
-            history = train_probabilistic_lstm(
-                model=model,
-                train_dataloader=train_dl,
-                val_dataloader=val_dl,
-                epochs=cfg.num_epochs,
-                lr=cfg.learning_rate,
-                patience=cfg.early_stopping_patience,
-                transform_targets=cfg.transform_targets,
-                scheduler_type=cfg.lr_scheduler,
-                min_lr=cfg.min_lr,
-                lr_patience=cfg.lr_patience,
-                lr_factor=cfg.lr_factor,
-                lr_step_size=cfg.lr_step_size,
-                lr_gamma=cfg.lr_gamma,
-                lr_warmup_epochs=cfg.lr_warmup_epochs,
-                lr_pct_start=cfg.lr_pct_start,
-                loss_type=cfg.loss_type if config["use_variance"] else "mse",
-                distribution_type=cfg.distribution_type if config["use_variance"] else "gaussian",
-                nll_alpha=nll_alpha,
-                nll_beta=nll_beta,
-                nll_gamma=nll_gamma
-            )
+        # Train the model using the PTTSD training function
+        history = train_pttsd(
+            model=model,
+            train_dataloader=train_dl,
+            val_dataloader=val_dl,
+            epochs=cfg.num_epochs,
+            lr=cfg.learning_rate,
+            patience=cfg.early_stopping_patience,
+            transform_targets=cfg.transform_targets,
+            scheduler_type=cfg.lr_scheduler,
+            min_lr=cfg.min_lr,
+            lr_patience=cfg.lr_patience,
+            lr_factor=cfg.lr_factor,
+            lr_step_size=cfg.lr_step_size,
+            lr_gamma=cfg.lr_gamma,
+            lr_warmup_epochs=cfg.lr_warmup_epochs,
+            lr_pct_start=cfg.lr_pct_start,
+            loss_type=train_loss,
+            distribution_type=train_distribution_type,
+            nll_alpha=nll_alpha,
+            nll_beta=nll_beta,
+            nll_gamma=nll_gamma,
+            use_uncertainty_regularization=use_regularization,
+            temporal_smooth_weight=temporal_weight,
+            diversity_weight=diversity_weight_val,
+            calibration_weight=calibration_weight_val,
+            seq2seq=cfg.seq2seq
+        )
         
         # Save model and metrics
         torch.save(model.state_dict(), os.path.join(exp_dir, "model.pth"))
@@ -185,12 +330,14 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         metrics_df.to_csv(os.path.join(exp_dir, "metrics.csv"), index=False)
         
         # Save the config
-        experiment_config = cfg.__dict__ if hasattr(cfg, '__dict__') else cfg.to_dict()
+        experiment_config = cfg.to_dict()
         experiment_config.update(config)
         experiment_config["seed"] = experiment_seed
         experiment_config["nll_alpha"] = nll_alpha
         experiment_config["nll_beta"] = nll_beta
         experiment_config["nll_gamma"] = nll_gamma
+        experiment_config["train_loss"] = train_loss
+        experiment_config["train_distribution_type"] = train_distribution_type
         
         with open(os.path.join(exp_dir, "config.json"), "w") as f:
             json.dump(experiment_config, f, indent=4, default=str)
@@ -198,18 +345,13 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         # Evaluate on test set
         print(f"\nEvaluating {config['name']} on test set...")
         
-        # Handle evaluation for deterministic model separately
-        if not config["use_variance"]:
-            # For deterministic model, we can't use the probabilistic evaluation
-            # Instead, use a simple MSE/MAE evaluation
-            test_results = evaluate_deterministic_model(model, test_dl, cfg.transform_targets)
-        else:
-            test_results = evaluate_probabilistic_lstm(
-                model=model,
-                test_dataloader=test_dl,
-                transform_targets=cfg.transform_targets,
-                distribution_type=cfg.distribution_type
-            )
+        test_results = evaluate_pttsd(
+            model=model,
+            test_dataloader=test_dl,
+            transform_targets=cfg.transform_targets,
+            distribution_type=train_distribution_type,
+            seq2seq=cfg.seq2seq
+        )
         
         # Save test metrics - keep all metrics in the saved data
         test_metrics = {
@@ -220,17 +362,12 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
         }
 
         # Add NLL if available (not for deterministic model)
-        if "test_nll" in test_results:
+        if "test_nll" in test_results and config["use_variance"]:
             test_metrics["test_nll"] = test_results["test_nll"]
             
         test_df = pd.DataFrame([test_metrics])
         test_df.to_csv(os.path.join(exp_dir, "test_metrics.csv"), index=False)
 
-        # But filter the metrics for plotting
-        plot_metrics = ["test_mae", "test_rmse"]
-        if "test_nll" in test_metrics:
-            plot_metrics.append("test_nll")
-        
         # Store results
         results[config["name"]] = {
             "history": history,
@@ -247,295 +384,12 @@ def run_ablation_studies(base_config=None, output_dir="ablation_results",
     
     return results
 
-def evaluate_deterministic_model(model, test_dataloader, transform_targets=False):
-    """
-    Simplified evaluation for deterministic models (no uncertainty).
-    """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-    model.eval()
-    
-    test_mae = test_rmse = 0.0
-    final_pred_test_maes = []
-    final_pred_test_rmses = []
-    
-    with torch.no_grad():
-        for batch_test_ids, X, Y, attention_masks in test_dataloader:
-            X, Y, attention_masks = X.to(device), Y.to(device), attention_masks.to(device)
-
-            # Squeeze Y dimensions
-            Y = Y.squeeze(-1)
-
-            # Create mask for valid values
-            mask = attention_masks
-            
-            # Apply log transformation if needed
-            if transform_targets:
-                Y_orig = Y.clone()
-                # Only transform valid positions
-                Y = torch.where(mask.bool(), torch.log1p(Y), Y)
-            else:
-                Y_orig = Y
-            
-            # Forward pass (returns only mean, None for std)
-            mean, _ = model(X, attention_mask=attention_masks)
-            mean = mean.squeeze(-1)
-            
-            # Transform back to original scale if needed
-            if transform_targets:
-                preds = torch.expm1(mean)
-            else:
-                preds = mean
-            
-            # Calculate metrics with masking
-            from prob_lstm import _point_metrics
-            mae, rmse, final_pred_mae, final_pred_rmse = _point_metrics(preds, Y_orig, mask)
-            test_mae += mae
-            test_rmse += rmse
-            final_pred_test_maes.append(final_pred_mae)
-            final_pred_test_rmses.append(final_pred_rmse)
-    
-    # Calculate average metrics
-    steps = len(test_dataloader)
-    avg_mae = test_mae / steps
-    avg_rmse = test_rmse / steps
-    
-    final_mae = np.mean(final_pred_test_maes) if final_pred_test_maes else 0
-    final_rmse = np.mean(final_pred_test_rmses) if final_pred_test_rmses else 0
-    
-    # Return results with the same structure as probabilistic evaluation
-    results = {
-        "test_mae": avg_mae,
-        "test_rmse": avg_rmse,
-        "final_test_mae": final_mae,
-        "final_test_rmse": final_rmse
-    }
-    
-    print(f"Test evaluation: MAE {avg_mae:.4f} | RMSE {avg_rmse:.4f} | "
-          f"Final MAE {final_mae:.4f} | Final RMSE {final_rmse:.4f}")
-    
-    return results
-
-# Add a custom training function for deterministic models
-def train_deterministic_model(model, train_dataloader, val_dataloader=None, 
-                       epochs=100, lr=1e-3, patience=15, transform_targets=False,
-                       scheduler_type="cosine", min_lr=1e-5, lr_patience=5, 
-                       lr_factor=0.5, lr_step_size=15, lr_gamma=0.1, 
-                       lr_warmup_epochs=5, lr_pct_start=0.3):
-    """
-    Trains a deterministic model (no uncertainty) using MSE loss.
-    """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-    
-    # Setup optimizer and early stopping
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    early_stopper = EarlyStopping(patience=patience)
-    
-    # Set up learning rate scheduler
-    if scheduler_type == "cosine":
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=epochs, eta_min=min_lr
-        )
-    elif scheduler_type == "plateau":
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='min', factor=lr_factor, patience=lr_patience, 
-            min_lr=min_lr, verbose=True
-        )
-    elif scheduler_type == "step":
-        scheduler = torch.optim.lr_scheduler.StepLR(
-            optimizer, step_size=lr_step_size, gamma=lr_gamma
-        )
-    else:
-        scheduler = None
-    
-    # History dictionary
-    history = {k: [] for k in ["train_mae", "train_rmse", "val_mae", "val_rmse", 
-                              "final_train_mae", "final_train_rmse", "final_val_mae", 
-                              "final_val_rmse", "learning_rate", "train_mse", "val_mse"]}
-    history["transform_targets"] = transform_targets
-    history["loss_type"] = "mse"  # Always MSE for deterministic model
-    
-    # Training loop
-    for epoch in tqdm(range(epochs), desc="Epochs"):
-        model.train()
-        train_mae = train_rmse = train_mse = 0.0
-        final_pred_maes = []
-        final_pred_rmses = []
-        
-        for batch_sample_ids, X, Y, attention_mask in train_dataloader:
-            X, Y, attention_mask = X.to(device), Y.to(device), attention_mask.to(device)
-            
-            # Preprocess data
-            mask = attention_mask
-            Y = Y.squeeze(-1)
-            
-            if transform_targets:
-                Y_orig = Y.clone()
-                Y = torch.where(mask.bool(), torch.log1p(Y), Y)
-            else:
-                Y_orig = Y
-                
-            # Forward pass - deterministic
-            optimizer.zero_grad()
-            mean, _ = model(X, attention_mask=attention_mask)
-            mean = mean.squeeze(-1)
-            
-            # Calculate loss on valid values only
-            valid_mean = mean[mask]
-            valid_Y = Y[mask]
-            loss = (valid_mean - valid_Y).pow(2).mean()
-            
-            # Backpropagation
-            loss.backward()
-            optimizer.step()
-            
-            # Calculate metrics
-            with torch.no_grad():
-                if transform_targets:
-                    preds = torch.expm1(mean)
-                else:
-                    preds = mean
-                    
-                mae, rmse, final_pred_mae, final_pred_rmse = _point_metrics(preds, Y_orig, mask)
-                train_mae += mae
-                train_mse += (rmse ** 2)
-                train_rmse += rmse
-                final_pred_maes.append(final_pred_mae)
-                final_pred_rmses.append(final_pred_rmse)
-        
-        # Calculate average metrics
-        steps = len(train_dataloader)
-        history["train_mse"].append(train_mse / steps)
-        history["train_mae"].append(train_mae / steps)
-        history["train_rmse"].append(train_rmse / steps)
-        history["final_train_mae"].append(np.mean(final_pred_maes) if final_pred_maes else 0)
-        history["final_train_rmse"].append(np.mean(final_pred_rmses) if final_pred_rmses else 0)
-        
-        # Store current learning rate
-        current_lr = optimizer.param_groups[0]['lr']
-        history["learning_rate"].append(current_lr)
-        
-        # Validation loop
-        if val_dataloader:
-            # ... validation logic similar to training but in eval mode ...
-            # (similar structure to the training loop but for validation)
-            model.eval()
-            val_mae = val_rmse = val_mse = 0.0
-            final_val_maes = []
-            final_val_rmses = []
-            
-            with torch.no_grad():
-                for batch_val_ids, Xv, Yv, attention_mask_v in val_dataloader:
-                    Xv, Yv, attention_mask_v = Xv.to(device), Yv.to(device), attention_mask_v.to(device)
-                    
-                    # Create mask and process targets
-                    mask_v = attention_mask_v
-                    Yv = Yv.squeeze(-1)
-                    
-                    if transform_targets:
-                        Yv_orig = Yv.clone()
-                        Yv = torch.where(mask_v.bool(), torch.log1p(Yv), Yv)
-                    else:
-                        Yv_orig = Yv
-                    
-                    # Get predictions 
-                    mean, _ = model(Xv, attention_mask=attention_mask_v)
-                    mean = mean.squeeze(-1)
-                    
-                    # Transform back to original scale if needed
-                    if transform_targets:
-                        preds = torch.expm1(mean)
-                    else:
-                        preds = mean
-                        
-                    # Calculate metrics
-                    mae, rmse, final_pred_mae, final_pred_rmse = _point_metrics(preds, Yv_orig, mask_v)
-                    val_mae += mae
-                    val_mse += (rmse ** 2)
-                    val_rmse += rmse
-                    final_val_maes.append(final_pred_mae)
-                    final_val_rmses.append(final_pred_rmse)
-            
-            # Calculate average validation metrics
-            val_steps = len(val_dataloader)
-            val_mse_avg = val_mse / val_steps
-            val_mae_avg = val_mae / val_steps
-            val_rmse_avg = val_rmse / val_steps
-            final_val_mae_avg = np.mean(final_val_maes) if final_val_maes else 0
-            final_val_rmse_avg = np.mean(final_val_rmses) if final_val_rmses else 0
-            
-            # Save validation metrics
-            history["val_mse"].append(val_mse_avg)
-            history["val_mae"].append(val_mae_avg)
-            history["val_rmse"].append(val_rmse_avg)
-            history["final_val_mae"].append(final_val_mae_avg)
-            history["final_val_rmse"].append(final_val_rmse_avg)
-            
-            # Early stopping with MAE
-            early_stop_metric = val_mae_avg
-            current_metrics = {
-                "epoch": epoch,
-                "val_mse": val_mse_avg,
-                "val_mae": val_mae_avg,
-                "val_rmse": val_rmse_avg,
-                "final_val_mae": final_val_mae_avg,
-                "final_val_rmse": final_val_rmse_avg,
-                "train_mse": history["train_mse"][-1],
-                "train_mae": history["train_mae"][-1],
-                "train_rmse": history["train_rmse"][-1],
-                "final_train_mae": history["final_train_mae"][-1],
-                "final_train_rmse": history["final_train_rmse"][-1],
-                "learning_rate": current_lr
-            }
-            early_stopper.step(early_stop_metric, model, metrics=current_metrics)
-            if early_stopper.early_stop:
-                print(f"Early stopping triggered at epoch {epoch}.")
-                break
-                
-            # Update learning rate scheduler
-            if scheduler_type == "plateau":
-                scheduler.step(val_mae_avg)
-            elif scheduler_type in ["cosine", "step"] and scheduler is not None:
-                scheduler.step()
-                
-            # Print progress
-            print(f"Ep {epoch+1}/{epochs} | LR {current_lr:.6f} | "
-                  f"Train MSE {history['train_mse'][-1]:.3f} | "
-                  f"Train MAE {history['train_mae'][-1]:.3f} | "
-                  f"Train RMSE {history['train_rmse'][-1]:.3f} | "
-                  f"Final Train MAE {history['final_train_mae'][-1]:.3f} | "
-                  f"Val MSE {val_mse_avg:.3f} | "
-                  f"Val MAE {val_mae_avg:.3f} | "
-                  f"Val RMSE {val_rmse_avg:.3f} | "
-                  f"Final Val MAE {final_val_mae_avg:.3f}")
-        else:
-            # Update scheduler and print if no validation
-            if scheduler_type in ["cosine", "step"] and scheduler is not None:
-                scheduler.step()
-            print(f"Ep {epoch+1}/{epochs} | LR {current_lr:.6f} | "
-                  f"Train MSE {history['train_mse'][-1]:.3f} | "
-                  f"Train MAE {history['train_mae'][-1]:.3f} | "
-                  f"Train RMSE {history['train_rmse'][-1]:.3f} | "
-                  f"Final Train MAE {history['final_train_mae'][-1]:.3f}")
-    
-    # Restore best weights
-    early_stopper.restore_best_weights(model)
-    best_metrics = early_stopper.get_best_metrics()
-    if best_metrics:
-        history["best_metrics"] = best_metrics
-    
-    return history
-
 def set_publication_style():
     """Set matplotlib parameters for publication-quality figures."""
     plt.style.use('seaborn-v0_8-paper')
     
     # Publication-ready parameters without font family specification
     mpl.rcParams.update({
-        # Remove the problematic font specifications
-        # 'font.family': 'serif',
-        # 'font.serif': ['Times New Roman', 'Palatino', 'Computer Modern Roman'],
         'font.size': 10,
         'axes.labelsize': 10,
         'axes.titlesize': 11,
@@ -741,7 +595,7 @@ def generate_comparison_report(results, output_dir):
         
         ax.set_title(metric_display)
         ax.set_ylabel("Score")
-        y_max = max(metric_values)
+        y_max = max(metric_values) if metric_values else 1
         ax.set_ylim(bottom=0, top=y_max * 1.15 if y_max > 0 else 1)
         
         # Add values on top of bars
@@ -941,7 +795,7 @@ if __name__ == "__main__":
     Main function to run ablation studies with proper configuration.
     """
     # Get configuration
-    cfg = BayesianLSTMConfig()
+    cfg = ImprovedBayesianLSTMConfig()
     
     # Reduce epochs for faster ablation studies
     cfg.num_epochs = 50
@@ -972,20 +826,21 @@ if __name__ == "__main__":
     print(f"Results saved to: {output_dir}")
     
     # Calculate average percentage changes across all metrics
-    for model_name, model_results in results.items():
-        if model_name != "Full_Model":
-            metrics = ["test_mae", "test_rmse", "final_test_mae", "final_test_rmse"]
-            changes = []
-            
-            for metric in metrics:
-                if metric in model_results["test_metrics"] and metric in results["Full_Model"]["test_metrics"]:
-                    baseline = results["Full_Model"]["test_metrics"][metric]
-                    model_value = model_results["test_metrics"][metric]
-                    pct_change = ((model_value - baseline) / baseline) * 100
-                    changes.append(pct_change)
-                    
-            avg_change = np.mean(changes) if changes else 0
-            print(f"{model_name}: Average performance change: {avg_change:.2f}% compared to Full Model")
+    if "Full_Model" in results:
+        for model_name, model_results in results.items():
+            if model_name != "Full_Model":
+                metrics = ["test_mae", "test_rmse", "final_test_mae", "final_test_rmse"]
+                changes = []
+                
+                for metric in metrics:
+                    if metric in model_results["test_metrics"] and metric in results["Full_Model"]["test_metrics"]:
+                        baseline = results["Full_Model"]["test_metrics"][metric]
+                        model_value = model_results["test_metrics"][metric]
+                        pct_change = ((model_value - baseline) / baseline) * 100
+                        changes.append(pct_change)
+                        
+                avg_change = np.mean(changes) if changes else 0
+                print(f"{model_name}: Average performance change: {avg_change:.2f}% compared to Full Model")
     
     # Final summary
     print("\nBest performing model configuration:")
